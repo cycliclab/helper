@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""
+Antigravity 全局能力导航与动态装载总控 (helper)
+聚合管理领域型与冷备型能力，支持热度动态排序、纯 JIT 查阅、会话级动态常驻挂载 (Mount)、
+JIT 路由内部子技能全量深度展开 (Deep Inspection) 与白名单原子联动。
+"""
+
+import os
+import sys
+import json
+import time
+import re
+
+import unicodedata
+
+HOME_DIR = os.path.expanduser("~")
+GEMINI_CONFIG_DIR = os.path.expanduser(os.environ.get("GEMINI_CONFIG_DIR", os.path.join(HOME_DIR, ".gemini", "config")))
+AGENTS_DIR_ROOT = os.path.expanduser(os.environ.get("AGENTS_HOME", os.path.join(HOME_DIR, ".agents")))
+
+HUB_STATS_FILE = os.path.expanduser(os.environ.get("HELPER_HUB_STATS", os.path.join(GEMINI_CONFIG_DIR, "hub_stats.json")))
+SKILLS_JSON_FILE = os.path.expanduser(os.environ.get("HELPER_SKILLS_JSON", os.path.join(GEMINI_CONFIG_DIR, "skills.json")))
+SKILLS_DIR = os.path.join(AGENTS_DIR_ROOT, "skills")
+AGENTS_DIR = os.path.join(AGENTS_DIR_ROOT, "agents")
+PLUGINS_DIR = os.path.join(GEMINI_CONFIG_DIR, "plugins")
+MY_PLUGINS_DIR = os.path.join(AGENTS_DIR_ROOT, "my-plugins")
+PACKS_DIR = os.path.join(AGENTS_DIR_ROOT, "agent-packs")
+
+CORE_SKILLS_BASELINE = [
+    "ask-matt", "code-audit", "code-review",
+    "codebase-memory-guide",
+    "dev-mvp-spec", "dev-quick-test", "dev-review-loop", "find-skills", "grill-with-docs", "gstack-router", "handoff",
+    "helper", "md-review", "open-code-review-delegate", "prior-art", "research", "reverse-skill-router", "rpa-wsl-cli",
+    "skill-creator", "tdd"
+]
+
+ROUTER_ALIASES = {
+    "reverse-router": "reverse-skill-router",
+    "matt": "ask-matt",
+    "gstack": "gstack-router"
+}
+
+def expand_path(path):
+    return os.path.expanduser(path) if isinstance(path, str) and path else path
+
+
+def clean_md(text):
+    if not text:
+        return ""
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    return text.strip()
+
+def display_width(text):
+    """计算包含中英文字符在终端中的实际显示宽度 (East Asian Width)"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(text))
+
+def pad_cell(text, width, align="left"):
+    """参考 00-surface-status 算法：精确按终端视觉宽度进行截断与填充"""
+    text = str(text) if text is not None else ""
+    w = display_width(text)
+    if w > width:
+        res = ""
+        cur = 0
+        for ch in text:
+            cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+            if cur + cw > width - 1:
+                res += "."
+                break
+            res += ch
+            cur += cw
+        text = res
+        w = display_width(text)
+
+    pad = width - w
+    if align == "right":
+        return " " * pad + text
+    elif align == "center":
+        left = pad // 2
+        right = pad - left
+        return " " * left + text + " " * right
+    else:
+        return text + " " * pad
+
+def parse_router_subskills(entry_file):
+    """动态解析 JIT 路由器 SKILL.md 中的全分子技能规程表格"""
+    entry_file = expand_path(entry_file)
+    if not entry_file or not os.path.exists(entry_file):
+        return []
+    
+    base_dir = os.path.dirname(entry_file)
+    try:
+        with open(entry_file, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    except Exception:
+        return []
+    
+    subskills = []
+    in_table = False
+    headers = []
+    current_section = ""
+    
+    for line in lines:
+        line_str = line.strip()
+        # 捕获 Markdown 标题作为上下文场景分类兜底（如 ### 1. 核心构建与交付流程）
+        if line_str.startswith("#"):
+            h_text = line_str.lstrip("#").strip()
+            h_text = re.sub(r"^\d+[\.、]\s*", "", h_text)
+            m = re.match(r"^([^(（]+)", h_text)
+            current_section = m.group(1).strip() if m else h_text
+            in_table = False
+            continue
+
+        if line_str.startswith("|") and line_str.endswith("|"):
+            parts = [clean_md(p) for p in line_str.strip("|").split("|")]
+            if not in_table:
+                headers = parts
+                in_table = True
+                continue
+            if all(re.match(r"^:?-+:?$", p) for p in parts):
+                continue
+            
+            row = dict(zip(headers, parts))
+            name = row.get("技能名称") or row.get("模块") or row.get("标识") or ""
+            desc = row.get("核心作用与一句话触发场景") or row.get("适用场景") or row.get("描述") or row.get("说明") or ""
+            path = row.get("物理规程绝对路径 (JIT 读取)") or row.get("物理文件绝对路径 (JIT 读取)") or row.get("目录") or row.get("路径") or ""
+            category = row.get("场景分类") or row.get("分类") or current_section or ""
+            
+            path = expand_path(path)
+            if path and not path.startswith("/"):
+                path = os.path.normpath(os.path.join(base_dir, path))
+            
+            # 若指向目录且存在 SKILL.md，自动指向该文件
+            if path and os.path.isdir(path):
+                candidate_skill = os.path.join(path, "SKILL.md")
+                if os.path.exists(candidate_skill):
+                    path = candidate_skill
+
+            if name:
+                subskills.append({
+                    "name": name,
+                    "desc": desc,
+                    "path": path,
+                    "category": category
+                })
+        else:
+            in_table = False
+            
+    return subskills
+
+def load_data():
+    if not os.path.exists(HUB_STATS_FILE):
+        return {"items": {}}
+    try:
+        with open(HUB_STATS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"items": {}}
+
+def save_data(data):
+    try:
+        with open(HUB_STATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        print(f"[Warning] 无法写入统计文件: {e}", file=sys.stderr)
+
+def get_active_dynamic_skills():
+    """获取当前动态挂载的额外技能"""
+    if not os.path.exists(SKILLS_JSON_FILE):
+        return []
+    try:
+        with open(SKILLS_JSON_FILE, "r", encoding="utf-8") as f:
+            s_data = json.load(f)
+        current = s_data.get("entries", [{}])[0].get("include_only", [])
+        return [s for s in current if s not in CORE_SKILLS_BASELINE]
+    except Exception:
+        return []
+
+def add_to_whitelist(skill_name):
+    """追加到 skills.json 白名单，返回是否已写入白名单。"""
+    if not os.path.exists(SKILLS_JSON_FILE):
+        print(f"[Warning] 未找到 skills.json，跳过白名单更新: {SKILLS_JSON_FILE}", file=sys.stderr)
+        return False
+    try:
+        with open(SKILLS_JSON_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        entries = data.get("entries")
+        if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
+            print(f"[Warning] skills.json 缺少有效的 entries[0] 结构，跳过白名单更新: {SKILLS_JSON_FILE}", file=sys.stderr)
+            return False
+        include_only = entries[0].setdefault("include_only", [])
+        if not isinstance(include_only, list):
+            print(f"[Warning] skills.json include_only 不是数组，跳过白名单更新: {SKILLS_JSON_FILE}", file=sys.stderr)
+            return False
+        if skill_name not in include_only:
+            include_only.append(skill_name)
+            include_only.sort()
+            with open(SKILLS_JSON_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+        return True
+    except Exception as e:
+        print(f"[Warning] 更新白名单失败: {e}", file=sys.stderr)
+        return False
+
+def remove_from_whitelist(skill_name):
+    """从 skills.json 白名单移除"""
+    if not os.path.exists(SKILLS_JSON_FILE):
+        return
+    try:
+        with open(SKILLS_JSON_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        entries = data.get("entries")
+        if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
+            return
+        include_only = entries[0].get("include_only", [])
+        if skill_name in include_only and skill_name not in CORE_SKILLS_BASELINE:
+            include_only.remove(skill_name)
+            with open(SKILLS_JSON_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        print(f"[Warning] 更新白名单失败: {e}", file=sys.stderr)
+
+def mount_skill(skill_name, src_path):
+    """挂载技能软链并尝试加入白名单，返回 (mounted, whitelist_synced)。"""
+    src_path = expand_path(src_path)
+    target = os.path.join(SKILLS_DIR, skill_name)
+    if not src_path or not os.path.exists(src_path):
+        print(f"[Error] 源路径不存在: {src_path}", file=sys.stderr)
+        return False, False
+    os.makedirs(SKILLS_DIR, exist_ok=True)
+    if os.path.lexists(target):
+        try:
+            os.remove(target)
+        except OSError:
+            pass
+    try:
+        os.symlink(src_path, target)
+        wl_ok = add_to_whitelist(skill_name)
+        return True, wl_ok
+    except Exception as e:
+        print(f"[Error] 软链失败: {e}", file=sys.stderr)
+        return False, False
+
+def unmount_skill(skill_name):
+    """卸载动态挂载的技能"""
+    target = os.path.join(SKILLS_DIR, skill_name)
+    if os.path.islink(target):
+        try:
+            os.remove(target)
+        except OSError:
+            pass
+    remove_from_whitelist(skill_name)
+
+def reset_all_dynamic():
+    """一键重置所有动态挂载项，恢复为核心原生常驻状态"""
+    dynamic = get_active_dynamic_skills()
+    for s in dynamic:
+        unmount_skill(s)
+    if os.path.exists(SKILLS_JSON_FILE):
+        try:
+            with open(SKILLS_JSON_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            entries = data.get("entries")
+            if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+                entries[0]["include_only"] = sorted(CORE_SKILLS_BASELINE)
+                with open(SKILLS_JSON_FILE, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2, ensure_ascii=False)
+            else:
+                print(f"[Warning] skills.json 缺少有效的 entries[0] 结构，跳过白名单重置: {SKILLS_JSON_FILE}", file=sys.stderr)
+        except Exception as e:
+            print(f"[Warning] 重置白名单失败: {e}", file=sys.stderr)
+    else:
+        print(f"[Info] 未找到 skills.json，已跳过白名单重置: {SKILLS_JSON_FILE}", file=sys.stderr)
+    print("========================================================================")
+    print("✨ 已重置为全局极简核心环境（所有动态挂载的领域技能已安全卸载并清出白名单）。")
+    print(f"当前常驻核心技能: {len(CORE_SKILLS_BASELINE)} 个")
+    print("========================================================================")
+
+def compute_percentage_score(item, now):
+    count = item.get("count", 0)
+    last_used = item.get("last_used", 0)
+    days_ago = max(0, (now - last_used) / 86400.0)
+
+    freq_score = min(60.0, (count / 15.0) * 60.0)
+    recency_score = 40.0 / (1.0 + (days_ago / 7.0))
+    total = int(round(freq_score + recency_score))
+    return max(0, min(100, total))
+
+def get_sorted_items(data):
+    now = time.time()
+    items = list(data.get("items", {}).values())
+
+    for it in items:
+        it["_pct_score"] = compute_percentage_score(it, now)
+
+    items.sort(key=lambda x: (x["_pct_score"], x.get("count", 0)), reverse=True)
+    return items
+
+def show_menu():
+    data = load_data()
+    sorted_items = get_sorted_items(data)
+    dynamic_active = set(get_active_dynamic_skills())
+
+    W_NO = 4
+    W_CAT = 26
+    W_NAME = 30
+    W_MODE = 6
+    W_SCORE = 6
+
+    print("==========================================================================================================")
+    print("                      🚀 Antigravity 全局能力导航与动态装载中心 (helper)                     ")
+    print("==========================================================================================================")
+    print(f"已收敛 {len(sorted_items)} 项领域与冷备能力 (按综合频次与时效热度自动排序):")
+    print()
+    print(f" {pad_cell('No.', W_NO, 'right')} | {pad_cell('分类', W_CAT)} | {pad_cell('能力标识', W_NAME)} | {pad_cell('模式', W_MODE, 'center')} | {pad_cell('热度', W_SCORE, 'right')} | 能力描述")
+    print("-" * 106)
+
+    for idx, it in enumerate(sorted_items, 1):
+        cat = it.get("category", "General")
+        name = it.get("name", "unknown")
+        mode = it.get("execution_mode", "jit")
+        title = it.get("title", "")
+        pct_str = f"{it.get('_pct_score', 0)}%"
+        mode_str = "MOUNT" if mode == "mount" else "JIT"
+
+        mount_info = it.get("mount_info", {})
+        s_name = mount_info.get("skill_name", name)
+        status_tag = " [已常驻]" if s_name in dynamic_active else ""
+        no_str = f"[{idx:>2}]"
+        print(f" {pad_cell(no_str, W_NO, 'right')} | {pad_cell(cat, W_CAT)} | {pad_cell(name, W_NAME)} | {pad_cell(mode_str, W_MODE, 'center')} | {pad_cell(pct_str, W_SCORE, 'right')} | {title}{status_tag}")
+
+    print("=" * 106)
+    if dynamic_active:
+        print(f"📌 当前动态常驻中: {', '.join(sorted(dynamic_active))} (可用 `helper reset` 一键卸载)")
+        print("-" * 106)
+    print("说明: 输入编号 [1-{}] 或能力标识调取；JIT 路由自动展开子技能（支持直达，如 `helper ask-matt tdd`）；输入 `reset` 重置。".format(len(sorted_items)))
+
+def print_subskills_table(subskills, target_name, entry_file):
+    """打印路由全量子技能清单表格"""
+    W_SNO = 4
+    W_SNAME = 29
+    W_SCAT = 20
+    print(f" {pad_cell('No.', W_SNO, 'right')} | {pad_cell('子技能名称', W_SNAME)} | {pad_cell('场景/分类', W_SCAT)} | 核心作用与触发场景")
+    print("-" * 106)
+    for s_idx, s in enumerate(subskills, 1):
+        s_name = s["name"]
+        s_cat = s["category"] if s["category"] else "-"
+        s_desc = s["desc"]
+        if len(s_desc) > 42:
+            s_desc = s_desc[:40] + ".."
+        no_str = f"[{s_idx:>2}]"
+        print(f" {pad_cell(no_str, W_SNO, 'right')} | {pad_cell(s_name, W_SNAME)} | {pad_cell(s_cat, W_SCAT)} | {s_desc}")
+    print("-" * 106)
+    print("💡 直达调阅提示:")
+    print(f"  1. 直达具体子技能: 运行 `helper {target_name} <子技能名>` (例如 `helper {target_name} {subskills[0]['name'] if subskills else 'tdd'}`)")
+    print(f"  2. 直接查看规程总表: read_file {entry_file}")
+
+def dispatch_item(key_or_idx, rest_args=None):
+    rest_args = [a for a in (rest_args or []) if a.strip()]
+    if key_or_idx.lower() == "reset":
+        reset_all_dynamic()
+        return
+
+    # 别名映射
+    key_or_idx = ROUTER_ALIASES.get(key_or_idx.lower(), key_or_idx)
+
+    data = load_data()
+    sorted_items = get_sorted_items(data)
+    target = None
+
+    if key_or_idx.isdigit():
+        idx = int(key_or_idx) - 1
+        if 0 <= idx < len(sorted_items):
+            target = sorted_items[idx]
+    else:
+        for it in sorted_items:
+            if it.get("name") == key_or_idx:
+                target = it
+                break
+
+    if not target:
+        print(f"[Error] 未找到匹配的能力: {key_or_idx}")
+        sys.exit(1)
+
+    target_name = target.get("name")
+    if target_name in data["items"]:
+        data["items"][target_name]["count"] = data["items"][target_name].get("count", 0) + 1
+        data["items"][target_name]["last_used"] = time.time()
+        save_data(data)
+
+    mode = target.get("execution_mode", "jit")
+    title = target.get("title")
+    category = target.get("category")
+    entry_file = expand_path(target.get("entry_file"))
+    new_pct = compute_percentage_score(target, time.time())
+    is_router = target.get("action_type") == "router"
+
+    print()
+    print("================================================================================================")
+    print(f"🎯 已选中能力: {target_name} ({title})")
+    print("================================================================================================")
+    print(f"所属分类: {category}")
+    print(f"运行模式: {'动态常驻挂载 (Workspace Mount)' if mode == 'mount' else '纯按需调阅 (JIT Read)'}")
+    print(f"当前热度: {new_pct}% (累计调用: {target.get('count', 1)} 次)")
+    print(f"入口指引: {entry_file}")
+    print("-" * 96)
+
+    prompt_text = ""
+
+    if mode == "mount":
+        prompt_text = " ".join(rest_args)
+        mount_info = target.get("mount_info", {})
+        s_name = mount_info.get("skill_name", target_name)
+        s_src = expand_path(mount_info.get("skill_src", target.get("path")))
+
+        ok, wl_ok = mount_skill(s_name, s_src)
+        if ok:
+            print(f"✅ 动态常驻已就绪:")
+            print(f"  + 技能软链: {os.path.join(SKILLS_DIR, s_name)} -> {s_src}")
+            if wl_ok:
+                print(f"  + 白名单已联动: {s_name} 已加入 skills.json")
+            else:
+                print("  + 白名单未更新（请检查 stderr 提示）")
+            print()
+            print("💡 后续使用提示:")
+            print(f"  - 在当前及后续轮次中，Agent 可作为一级公民直接调用 `{s_name}`，无需重复调起 helper。")
+            print(f"  - 任务开发完毕后，可随时运行 `helper reset` 恢复为 {len(CORE_SKILLS_BASELINE)} 强原生基线状态。")
+        else:
+            print("⚠️ 自动挂载失败，降级为 JIT 查阅:")
+            print(f"  1. 查阅规程: read_file {entry_file}")
+    elif is_router:
+        subskills = parse_router_subskills(entry_file)
+        sub_query = rest_args[0] if rest_args else None
+
+        # 若指定了二级子技能
+        if sub_query:
+            matched = []
+            for s in subskills:
+                if sub_query.lower() in s["name"].lower() or sub_query.lower() in s["desc"].lower():
+                    matched.append(s)
+
+            if matched:
+                prompt_text = " ".join(rest_args[1:])
+                print(f"🔍 命中了 {len(matched)} 项匹配的子技能规程 (关键词: '{sub_query}'):")
+                print()
+                for m in matched:
+                    cat_tag = f"[{m['category']}] " if m['category'] else ""
+                    print(f"📌 子技能: {m['name']} {cat_tag}")
+                    print(f"   作用与场景: {m['desc']}")
+                    print(f"   规程绝对路径: {m['path']}")
+                    print(f"   执行方式: read_file {m['path']}")
+                    print("-" * 96)
+            else:
+                prompt_text = " ".join(rest_args)
+                print(f"⚠️ 未直接匹配到子技能 '{sub_query}'，已回退展开 {target_name} 全量清单（请结合用户意图推荐可能的目标选项）：")
+                print()
+                print_subskills_table(subskills, target_name, entry_file)
+        else:
+            # 全量展开子技能清单
+            print(f"📦 JIT 路由深度展开: 已收敛 {len(subskills)} 项底层专业技能规程")
+            print()
+            print_subskills_table(subskills, target_name, entry_file)
+    else:
+        prompt_text = " ".join(rest_args)
+        print("💡 JIT 调阅指引 (推荐 Agent / 用户执行):")
+        print(f"  1. 查阅规程: read_file {entry_file}")
+
+    if prompt_text:
+        print("-" * 96)
+        print(f"📝 透传任务 Prompt: {prompt_text}")
+        print("💡 同轮接续指令: 请立即 read_file 上述规程文件，并直接以此 Prompt 作为输入执行任务。")
+
+    print("================================================================================================")
+
+def print_help():
+    """打印 helper 用法与示例。"""
+    print("""Antigravity 全局能力导航与动态装载总控 (helper)
+
+Usage:
+  helper                                      无参展示按热度排序的能力总表
+  helper <编号|能力标识> [子技能] [Prompt...] 按编号或标识调取能力（JIT 查阅或 Mount 动态常驻）
+  helper expand|show|inspect <路由名> [子技能] [Prompt...]
+                                              深度展开 JIT 路由器子技能清单（支持别名: reverse-router, matt, gstack）
+  helper reset                                卸载全部动态常驻技能，恢复核心基线
+  helper -h|--help|help                       显示本帮助信息
+
+Examples (常用示例):
+  helper
+  helper ask-matt tdd
+  helper expand ask-matt tdd
+  helper idea-refine "精炼架构方案"
+  helper reset
+""")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        show_menu()
+    elif args[0].strip().lower() in ("-h", "--help", "help"):
+        print_help()
+    elif args[0].strip().lower() in ("expand", "show", "inspect"):
+        if len(args) < 2 or not args[1].strip():
+            print(f"[Error] `{args[0].strip()}` 缺少目标路由器参数，例如: helper expand ask-matt", file=sys.stderr)
+            sys.exit(1)
+        dispatch_item(args[1].strip(), args[2:])
+    elif len(args) == 1:
+        cmd = args[0].strip()
+        if not cmd:
+            show_menu()
+        else:
+            dispatch_item(cmd)
+    else:
+        dispatch_item(args[0].strip(), args[1:])
+
+if __name__ == "__main__":
+    main()

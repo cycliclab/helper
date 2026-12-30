@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+.serena/
+.codebase-memory/
+.DS_Store

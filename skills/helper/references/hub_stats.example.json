@@ -1,0 +1,42 @@
+{
+  "items": {
+    "ask-matt": {
+      "name": "ask-matt",
+      "category": "JIT Router / Engineering",
+      "title": "Matt Pocock 软件工程总控 JIT 路由 (TDD/Review/架构)",
+      "count": 10,
+      "last_used": 1797100000.0,
+      "path": "~/.agents/my-plugins/mattpocock-skills/skills/engineering/ask-matt",
+      "entry_file": "~/.agents/my-plugins/mattpocock-skills/skills/engineering/ask-matt/SKILL.md",
+      "action_type": "router",
+      "execution_mode": "jit"
+    },
+    "idea-refine": {
+      "name": "idea-refine",
+      "category": "Architecture",
+      "title": "发散收敛式想法精炼与假设压力测试 (Divergent/Convergent/One-Pager)",
+      "count": 6,
+      "last_used": 1797100000.0,
+      "path": "~/.agents/my-skills/agent-skills/skills/idea-refine",
+      "entry_file": "~/.agents/my-skills/agent-skills/skills/idea-refine/SKILL.md",
+      "action_type": "docs",
+      "execution_mode": "jit"
+    },
+    "hallmark": {
+      "name": "hallmark",
+      "category": "Frontend UI/UX",
+      "title": "反 AI 工业通病 (Anti-AI-Slop) 原创结构化前端设计与审计",
+      "count": 6,
+      "last_used": 1797100000.0,
+      "path": "~/.agents/my-skills/frontend-visual/hallmark",
+      "entry_file": "~/.agents/my-skills/frontend-visual/hallmark/SKILL.md",
+      "action_type": "docs",
+      "execution_mode": "mount",
+      "mount_info": {
+        "mode": "mount",
+        "skill_name": "hallmark",
+        "skill_src": "~/.agents/my-skills/frontend-visual/hallmark"
+      }
+    }
+  }
+}

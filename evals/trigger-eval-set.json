@@ -1,0 +1,10 @@
+[
+  {"query": "/helper", "should_trigger": true},
+  {"query": "/helper ask-matt tdd 给登录接口补测试", "should_trigger": true},
+  {"query": "查看当前可用的冷备技能目录", "should_trigger": true},
+  {"query": "运行 helper reset 还原极简基线", "should_trigger": true},
+  {"query": "帮我按需挂载 hallmark 前端设计技能", "should_trigger": true},
+  {"query": "写一个 Python 快速排序函数", "should_trigger": false},
+  {"query": "git status 查看当前仓库变更", "should_trigger": false},
+  {"query": "用 md-review 审查 README.md", "should_trigger": false}
+]
